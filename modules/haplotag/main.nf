@@ -19,7 +19,7 @@ process HAPLOTAG_BAM {
     -o "${meta.sampleID}_${meta.chr}_haplotagged.bam" \
     --reference ${ref_genome} \
     --output-haplotag-list "${meta.sampleID}_${meta.chr}_haplotag_list" \
-    --output-threads 12 \
+    --output-threads ${task.cpus} \
     --ignore-read-groups \
     ${vcf} ${bam}
     """

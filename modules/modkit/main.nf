@@ -23,7 +23,7 @@ process MODKIT {
       --cpg \
       --combine-strands \
       --log-filepath "${meta.hp}_${meta.sampleID}_${meta.chr}_methylation.log" \
-      -t 12
+      -t ${task.cpus}
       
     """
 }

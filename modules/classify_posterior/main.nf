@@ -23,6 +23,7 @@ process CLASSIFY_POSTERIOR {
     def chunk     = params.methylation_chunk_size ?: 50000
     def batch     = params.methylation_sample_batch_size ?: 100
     """
+    export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
     rho=\$(awk -F',' 'NR==1{for(i=1;i<=NF;i++) if(\$i=="purity") c=i} NR==2{print \$c}' ${purity_ploidy})
 
     locate methylation classify-posterior \

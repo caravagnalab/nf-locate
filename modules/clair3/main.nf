@@ -19,7 +19,7 @@ process CLAIR3 {
   /opt/bin/run_clair3.sh \
   --bam_fn="${bam}" \
   --ref_fn="${ref}" \
-  --threads=12 \
+  --threads=${task.cpus} \
   --platform="ont" \
   --model_path="/opt/models/${params.model_name}" \
   --output="." \

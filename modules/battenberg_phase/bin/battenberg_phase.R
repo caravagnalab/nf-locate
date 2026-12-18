@@ -14,6 +14,8 @@ option_list <- list(
   make_option('--shapeit', type = 'character', help = 'SHAPEIT4 phased VCF (bgzipped)'),
   make_option('--normal',  type = 'character', help = 'Normal sample VCF with DP/AD (bgzipped)'),
   make_option('--output',  type = 'character', help = 'Output VCF path (plain .vcf, will be bgzipped)'),
+  make_option('--output-haplotag', type = 'character', default = NULL, dest = 'output_haplotag',
+              help = 'Optional chromosome-scale Battenberg-corrected SHAPEIT4 VCF for haplotagging (plain .vcf)'),
   make_option('--sample',  type = 'character', help = 'Sample ID'),
   make_option('--chr',     type = 'character', help = 'Chromosome'),
   make_option('--qual',    type = 'double', default = 10, help = 'Minimum QUAL for tumor records [default %default]'),
@@ -367,6 +369,67 @@ write.vcf(vcf_in, file = opt$output)
 written <- paste0(opt$output, ifelse(grepl('\\.gz$', opt$output), '', '.gz'))
 if (written != opt$output && file.exists(written)) {
   file.rename(written, opt$output)
+}
+
+# --- optional: write chromosome-scale Battenberg-corrected SHAPEIT4 VCF ---
+# --- for haplotagging short-read-normal cohorts (e.g. PDO organoids)    ---
+if (!is.null(opt$output_haplotag) && nzchar(opt$output_haplotag)) {
+  message('Writing Battenberg-corrected SHAPEIT4 haplotag VCF: ', opt$output_haplotag)
+  contig_lines <- grep('^##contig=', vcf_in@meta, value = TRUE)
+  sample_name <- if (!is.null(opt$sample) && nzchar(opt$sample)) opt$sample else 'TUMOR'
+  hdr <- c(
+    '##fileformat=VCFv4.2',
+    contig_lines,
+    '##INFO=<ID=SEGMENT_H1,Number=1,Type=Float,Description="PCF segment value for haplotype 1 BAF, expanded across its genomic orientation interval">',
+    '##INFO=<ID=ORIENTATION_SEGMENT,Number=1,Type=Integer,Description="Chromosome-local Battenberg orientation interval identifier">',
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Battenberg-corrected SHAPEIT4 phased genotype">',
+    '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set (1-based start of Battenberg orientation interval)">',
+    '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Tumour allelic depths for REF and ALT">',
+    paste(c('#CHROM', 'POS', 'ID', 'REF', 'ALT', 'QUAL', 'FILTER', 'INFO', 'FORMAT', sample_name), collapse = '\t')
+  )
+
+  si_het <- shapeit %>%
+    filter(H1 %in% c('0', '1'), H2 %in% c('0', '1'), H1 != H2) %>%
+    distinct(CHROM, POS, .keep_all = TRUE) %>%
+    arrange(POS)
+
+  tumor_ad <- tumor %>%
+    select(CHROM, POS, REF, ALT, NR, NV) %>%
+    distinct(CHROM, POS, REF, ALT, .keep_all = TRUE)
+
+  si_het <- si_het %>%
+    left_join(tumor_ad, by = c('CHROM', 'POS', 'REF', 'ALT'))
+
+  body_lines <- character(0)
+  if (nrow(si_het) > 0 && nrow(orientation_intervals) > 0) {
+    si_pos <- as.integer(si_het$POS)
+    si_idx <- findInterval(si_pos, orientation_intervals$start)
+    si_in <- si_idx > 0
+    si_in[si_in] <- si_pos[si_in] <= orientation_intervals$end[si_idx[si_in]]
+    if (any(si_in)) {
+      si_sub <- si_het[si_in, , drop = FALSE]
+      iv_idx <- si_idx[si_in]
+      seg_vals <- orientation_intervals$SEGMENT_H1[iv_idx]
+      orient_ids <- orientation_intervals$ORIENTATION_SEGMENT[iv_idx]
+      ps_vals <- orientation_intervals$start[iv_idx]
+      do_swap <- !is.na(seg_vals) & seg_vals < 0.5
+      gt_h1 <- ifelse(do_swap, si_sub$H2, si_sub$H1)
+      gt_h2 <- ifelse(do_swap, si_sub$H1, si_sub$H2)
+      gt_str <- paste0(gt_h1, '|', gt_h2)
+      nr_val <- ifelse(is.na(si_sub$NR), 0L, as.integer(si_sub$NR))
+      nv_val <- ifelse(is.na(si_sub$NV), 0L, as.integer(si_sub$NV))
+      ad_str <- paste0(nr_val, ',', nv_val)
+      info_str <- paste0('SEGMENT_H1=', fmt_num(seg_vals), ';ORIENTATION_SEGMENT=', orient_ids)
+      smp_str <- paste0(gt_str, ':', ps_vals, ':', ad_str)
+      body_lines <- paste(
+        si_sub$CHROM, as.integer(si_sub$POS), '.', si_sub$REF, si_sub$ALT,
+        '.', 'PASS', info_str, 'GT:PS:AD', smp_str,
+        sep = '\t'
+      )
+    }
+  }
+  writeLines(c(hdr, body_lines), con = opt$output_haplotag)
+  message('Wrote ', length(body_lines), ' phased SHAPEIT4 records to haplotag VCF.')
 }
 
 message('Done.')
