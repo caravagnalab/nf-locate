@@ -2,6 +2,7 @@
 
 include { PREPARE_TABLE_VCF } from '../../modules/prepare_table_vcf/'
 include { PREPARE_TABLE_METHYLATION } from '../../modules/prepare_table_methylation/'
+include { BUILD_CN_HAPLOTYPE_MAP } from '../../modules/build_cn_haplotype_map/'
 include { PREPARE_TABLE_SOMATIC_VCF } from '../../modules/prepare_table_somatic_vcf/'
 include { ALIGN_VAF as ALIGN_VAF_CHROM } from '../../modules/align_vaf/'
 include { ALIGN_VAF as ALIGN_VAF_GENOME } from '../../modules/align_vaf/'
@@ -149,6 +150,7 @@ workflow LOCATE_CN {
         cn = CN_INFERENCE.out.cn
         cn_segments = CN_EXPAND_SEGMENTS.out.segments
         purity_ploidy = CN_INFERENCE.out.purity_ploidy
+        segment_posteriors = CN_INFERENCE.out.segment_posteriors
         cn_plot = CN_PLOT.out.plot
         cn_diagnostic_plot = CN_DIAGNOSTIC_PLOT.out.plot
 }
@@ -189,11 +191,11 @@ workflow LOCATE_METHYLATION {
             [meta.subMap(key), bed, tbi]
         }.join(meth_h2_tumor.map { meta, bed, tbi ->
             [meta.subMap(key), bed, tbi]
-        }).join(meth_h1_normal.map { meta, bed, tbi ->
+        }, failOnMismatch: true, failOnDuplicate: true).join(meth_h1_normal.map { meta, bed, tbi ->
             [meta.subMap(key), bed, tbi]
-        }).join(meth_h2_normal.map { meta, bed, tbi ->
+        }, failOnMismatch: true, failOnDuplicate: true).join(meth_h2_normal.map { meta, bed, tbi ->
             [meta.subMap(key), bed, tbi]
-        })
+        }, failOnMismatch: true, failOnDuplicate: true)
 
         // Tumor/normal H1/H2 orientation: phasing labels H1/H2 arbitrarily per phase
         // block, independently per sample, so tumor and normal H1 only agree by
@@ -202,13 +204,22 @@ workflow LOCATE_METHYLATION {
         // silently compare mismatched haplotypes about half the time.
         if (params.methylation_reorient.toString() == 'true') {
             meth_table_input = meth_table_input
-                .join(tumor_phased_vcf.map { meta, v, tbi -> [meta.subMap(key), v] })
-                .join(normal_phased_vcf.map { meta, v -> [meta.subMap(key), v] })
+                .join(tumor_phased_vcf.map { meta, v, tbi -> [meta.subMap(key), v] }, failOnMismatch: true, failOnDuplicate: true)
+                .join(normal_phased_vcf.map { meta, v -> [meta.subMap(key), v] }, failOnMismatch: true, failOnDuplicate: true)
         } else {
             no_file_vcf = file("${projectDir}/assets/NO_FILE")
             meth_table_input = meth_table_input.map { k, a, b, c, d, e, f, g, h -> [k, a, b, c, d, e, f, g, h, no_file_vcf, no_file_vcf] }
         }
 
+        // Build an explicit per-chromosome CN-to-haplotype map (keeping provenance
+        // and masking unresolved/deleted haplotypes cleanly).
+        map_vcf = tumor_phased_vcf.map { meta, v, tbi -> [meta.subMap('sampleID'), meta.subMap(key), v, tbi] }
+        map_cn = cn_segments.map { meta, f -> [meta.subMap('sampleID'), f] }
+        map_purity = purity_ploidy.map { meta, f -> [meta.subMap('sampleID'), f] }
+        map_input = map_vcf.combine(map_cn, by: 0).combine(map_purity, by: 0)
+            .map { sample, meta, v, tbi, cn, pp -> [meta, v, tbi, cn, pp] }
+        BUILD_CN_HAPLOTYPE_MAP(map_input)
+        meth_table_input = meth_table_input.join(BUILD_CN_HAPLOTYPE_MAP.out.cn_map, failOnMismatch: true, failOnDuplicate: true)
         methylation_table = PREPARE_TABLE_METHYLATION(meth_table_input).table
 
         // purity_ploidy is one row per sampleID (genome-wide) -- fan it out
@@ -252,6 +263,7 @@ workflow LOCATE_METHYLATION {
         }
 
     emit:
+        cn_haplotype_map = BUILD_CN_HAPLOTYPE_MAP.out.cn_map
         betat = METHYLATION_INFERENCE.out.betat
         asm   = METHYLATION_INFERENCE.out.asm
         classified = run_taxonomy ? CLASSIFY_POSTERIOR.out.classified : Channel.empty()

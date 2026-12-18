@@ -137,12 +137,14 @@ seg_input <- join %>%
   arrange(CHROM, POS)
 
 result <- join %>%
-  mutate(SEGMENT_H1 = NA_real_, PHASED_H1 = NA_real_, PHASED_H2 = NA_real_)
+  mutate(SEGMENT_H1 = NA_real_, PHASED_H1 = NA_real_, PHASED_H2 = NA_real_,
+         ORIENTATION_SEGMENT = NA_integer_)
 
 # selectFastPcf's runFastPcf (n < 1000 branch) hardcodes L = 8 and requires
 # n >= 6*L = 48 data points, otherwise filterMarkS4 indexes with mixed
 # positive/negative subscripts and errors out.
 MIN_SEG_POINTS <- 49
+orientation_intervals <- data.frame()
 
 if (nrow(seg_input) >= MIN_SEG_POINTS) {
   sdev <- Battenberg:::getMad(
@@ -158,15 +160,61 @@ if (nrow(seg_input) >= MIN_SEG_POINTS) {
     yest = TRUE
   )
 
+  # selectFastPcf returns a piecewise-constant fitted orientation at the SNPs
+  # used for segmentation. The previous implementation joined those values
+  # back by exact SNP position, so only segmentation-input records were
+  # swapped. Other phased germline variants inside the same segment retained
+  # the opposite orientation and the corrected VCF became internally
+  # inconsistent. Expand each fitted run to a genomic interval before applying
+  # the orientation. Boundaries between adjacent runs are placed halfway
+  # between their nearest informative markers; sequence outside the first and
+  # last informative markers remains unresolved.
   seg_input$SEGMENT_H1 <- hap_segs$yhat
-  seg_input$PHASED_H1 <- ifelse(seg_input$SEGMENT_H1 < 0.5, 1 - seg_input$BAF_H1_SI, seg_input$BAF_H1_SI)
-  seg_input$PHASED_H2 <- ifelse(seg_input$SEGMENT_H1 < 0.5, 1 - seg_input$BAF_H2_SI, seg_input$BAF_H2_SI)
+  seg_input$ORIENTATION_SEGMENT <- cumsum(
+    c(TRUE, abs(diff(seg_input$SEGMENT_H1)) > 1e-12)
+  )
 
+  orientation_intervals <- seg_input %>%
+    group_by(ORIENTATION_SEGMENT) %>%
+    summarise(
+      CHROM = first(CHROM),
+      marker_start = min(POS),
+      marker_end = max(POS),
+      SEGMENT_H1 = first(SEGMENT_H1),
+      n_orientation_markers = n(),
+      .groups = 'drop'
+    ) %>%
+    arrange(marker_start)
+
+  orientation_intervals$start <- orientation_intervals$marker_start
+  orientation_intervals$end <- orientation_intervals$marker_end
+  if (nrow(orientation_intervals) > 1) {
+    boundaries <- floor(
+      (orientation_intervals$marker_end[-nrow(orientation_intervals)] +
+       orientation_intervals$marker_start[-1]) / 2
+    )
+    orientation_intervals$end[-nrow(orientation_intervals)] <- boundaries
+    orientation_intervals$start[-1] <- boundaries + 1
+  }
+
+  interval_index <- findInterval(result$POS, orientation_intervals$start)
+  in_interval <- interval_index > 0
+  in_interval[in_interval] <-
+    result$POS[in_interval] <= orientation_intervals$end[interval_index[in_interval]]
+  result$ORIENTATION_SEGMENT[in_interval] <-
+    orientation_intervals$ORIENTATION_SEGMENT[interval_index[in_interval]]
+  result$SEGMENT_H1[in_interval] <-
+    orientation_intervals$SEGMENT_H1[interval_index[in_interval]]
   result <- result %>%
-    select(-SEGMENT_H1, -PHASED_H1, -PHASED_H2) %>%
-    left_join(
-      seg_input %>% select(CHROM, POS, SEGMENT_H1, PHASED_H1, PHASED_H2),
-      by = c('CHROM', 'POS')
+    mutate(
+      PHASED_H1 = ifelse(
+        is.na(SEGMENT_H1), NA_real_,
+        ifelse(SEGMENT_H1 < 0.5, 1 - BAF_H1_SI, BAF_H1_SI)
+      ),
+      PHASED_H2 = ifelse(
+        is.na(SEGMENT_H1), NA_real_,
+        ifelse(SEGMENT_H1 < 0.5, 1 - BAF_H2_SI, BAF_H2_SI)
+      )
     )
 } else {
   message('Only ', nrow(seg_input), ' positions passed segmentation filters (gt_DP_T > ', opt$min_dp_tumor,
@@ -204,6 +252,9 @@ if (global_flip) {
       tmp = PHASED_H1, PHASED_H1 = PHASED_H2, PHASED_H2 = tmp
     ) %>%
     select(-tmp)
+  if (nrow(orientation_intervals) > 0) {
+    orientation_intervals$SEGMENT_H1 <- 1 - orientation_intervals$SEGMENT_H1
+  }
 }
 
 # --- annotate the original tumor VCF and write output ---
@@ -219,6 +270,7 @@ ann <- result %>%
     DP_T = gt_DP_T,
     DP_N = gt_DP_N,
     SEGMENT_H1 = SEGMENT_H1,
+    ORIENTATION_SEGMENT = ORIENTATION_SEGMENT,
     SWAP = !is.na(SEGMENT_H1) & SEGMENT_H1 < 0.5
   )
 
@@ -239,8 +291,30 @@ baf_h2 <- fmt_num(ann$BAF_H2[idx])
 dp_t   <- fmt_num(ann$DP_T[idx], digits = 0)
 dp_n   <- fmt_num(ann$DP_N[idx], digits = 0)
 seg_h1 <- fmt_num(ann$SEGMENT_H1[idx])
+orientation_segment <- fmt_num(ann$ORIENTATION_SEGMENT[idx], digits = 0)
 
-new_info <- paste0('BAF_H1=', baf_h1, ';BAF_H2=', baf_h2, ';DP_T=', dp_t, ';DP_N=', dp_n, ';SEGMENT_H1=', seg_h1)
+# The BAF/depth annotations above exist only at sites shared with the matched
+# normal. Re-haplotagging, however, consumes every phased heterozygous record in
+# the tumour VCF. Apply the interval orientation directly to all VCF positions,
+# including phased tumour records absent from the tumour-normal BAF join.
+segment_for_vcf <- rep(NA_real_, nrow(fix_df))
+orientation_for_vcf <- rep(NA_integer_, nrow(fix_df))
+if (nrow(orientation_intervals) > 0) {
+  vcf_pos <- as.integer(fix_df$POS)
+  vcf_interval_index <- findInterval(vcf_pos, orientation_intervals$start)
+  vcf_in_interval <- vcf_interval_index > 0
+  vcf_in_interval[vcf_in_interval] <-
+    vcf_pos[vcf_in_interval] <= orientation_intervals$end[vcf_interval_index[vcf_in_interval]]
+  segment_for_vcf[vcf_in_interval] <-
+    orientation_intervals$SEGMENT_H1[vcf_interval_index[vcf_in_interval]]
+  orientation_for_vcf[vcf_in_interval] <-
+    orientation_intervals$ORIENTATION_SEGMENT[vcf_interval_index[vcf_in_interval]]
+}
+seg_h1 <- fmt_num(segment_for_vcf)
+orientation_segment <- fmt_num(orientation_for_vcf, digits = 0)
+
+new_info <- paste0('BAF_H1=', baf_h1, ';BAF_H2=', baf_h2, ';DP_T=', dp_t, ';DP_N=', dp_n,
+                   ';SEGMENT_H1=', seg_h1, ';ORIENTATION_SEGMENT=', orientation_segment)
 existing_info <- fix_df$INFO
 existing_info[is.na(existing_info) | existing_info == '.'] <- ''
 sep <- ifelse(existing_info == '', '', ';')
@@ -253,13 +327,13 @@ vcf_in@meta <- c(
   '##INFO=<ID=BAF_H2,Number=1,Type=Float,Description="Battenberg-corrected B-allele frequency for haplotype 2">',
   '##INFO=<ID=DP_T,Number=1,Type=Integer,Description="Raw tumor read depth at this position (un-normalized; combine with DP_N downstream across all chromosomes for a genome-wide-normalized depth ratio)">',
   '##INFO=<ID=DP_N,Number=1,Type=Integer,Description="Raw normal read depth at this position (un-normalized; combine with DP_T downstream across all chromosomes for a genome-wide-normalized depth ratio)">',
-  '##INFO=<ID=SEGMENT_H1,Number=1,Type=Float,Description="PCF segment value for haplotype 1 BAF">'
+  '##INFO=<ID=SEGMENT_H1,Number=1,Type=Float,Description="PCF segment value for haplotype 1 BAF, expanded across its genomic orientation interval">',
+  '##INFO=<ID=ORIENTATION_SEGMENT,Number=1,Type=Integer,Description="Chromosome-local Battenberg orientation interval identifier">'
 )
 
 # --- swap GT alleles where SEGMENT_H1 < 0.5, so the output VCF reflects ---
 # --- the Battenberg-corrected haplotype assignment for re-haplotagging ---
-swap <- ann$SWAP[idx]
-swap[is.na(swap)] <- FALSE
+swap <- !is.na(segment_for_vcf) & segment_for_vcf < 0.5
 
 if (any(swap)) {
   gt_mat <- vcf_in@gt
