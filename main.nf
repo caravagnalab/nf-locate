@@ -32,7 +32,7 @@ include { WHATSHAP } from "./modules/whatshap/"
 include { DOWNLOAD_REFERENCES } from "./subworkflows/download_references/main"
 include { BATTENBERG_PHASE } from "./modules/battenberg_phase/main"
 include { BCFTOOLS_CONCAT } from "./modules/bcftools_concat/main"
-include { LOCATE_CN; LOCATE_METHYLATION } from "./subworkflows/locate/main"
+include { LOCATE_CN; LOCATE_METHYLATION; LOCATE_METHYLATION_TUMOUR_ONLY; LOCATE_SOMATIC } from "./subworkflows/locate/main"
 
 
 include { samplesheetToList } from 'plugin/nf-schema'
@@ -116,10 +116,24 @@ workflow LOCATE_ONLY {
     imprinted_genes = params.imprinted_genes
         ? file(params.imprinted_genes, checkIfExists: true) : file("${projectDir}/assets/NO_FILE")
 
-    LOCATE_CN(concat_vcf.vcf, Channel.empty(), centromere_bed, low_mappability_bed)
+    // Optional somatic VCFs (ClairS) and total-BAM tumour bedMethyls if present in upstream_dir
+    somatic_rows = samples.collectMany { sm ->
+        def sv = file("${up}/variant_calling/clairS/${sm}/${sm}_variants.vcf.gz")
+        sv.exists() ? [[[sampleID: sm], sv]] : []
+    }
+    somatic_ch = Channel.fromList(somatic_rows)
+    total_rows = samples.collectMany { sm -> chroms.collectMany { ch ->
+        def stem = "${up}/modkit/${sm}/Tumor_${sm}_${ch}_methylation.bed.gz"
+        def f = file(stem)
+        f.exists() ? [[[sampleID: sm, chr: ch], f, file(stem + '.tbi')]] : []
+    } }
+    meth_total_t = Channel.fromList(total_rows)
+
+    LOCATE_CN(concat_vcf.vcf, somatic_ch, centromere_bed, low_mappability_bed)
 
     LOCATE_METHYLATION(
-        meth.call('H1', 'Tumor'), meth.call('H2', 'Tumor'), meth.call('H1', 'Normal'), meth.call('H2', 'Normal'),
+        meth.call('H1', 'Tumor'), meth.call('H2', 'Tumor'), meth_total_t,
+        meth.call('H1', 'Normal'), meth.call('H2', 'Normal'),
         LOCATE_CN.out.purity_ploidy,
         LOCATE_CN.out.cn_segments,
         reftss_promoters,
@@ -129,8 +143,181 @@ workflow LOCATE_ONLY {
     )
 }
 
+// Re-run cleanly from BATTENBERG_PHASE downward using already-completed upstream outputs
+// (split/, haplotagphase/, shapeit4/, longphase/ or whatshap/, variant_calling/clairS/,
+// and normal modkit/ when shortread=false). Regenerates interval-corrected battenberg VCFs,
+// re-haplotagged tumour BAMs, H1/H2/total tumour modkit tracks, LOCATE_CN, and LOCATE_METHYLATION.
+workflow FROM_BATTENBERG {
+    if (!params.upstream_dir)   { error "--upstream_dir is required with --from_battenberg" }
+    if (!params.locate_samples) { error "--locate_samples (comma-separated sample IDs) is required with --from_battenberg" }
+
+    up      = params.upstream_dir.toString()
+    samples = params.locate_samples.toString().split(',').collect { it.trim() }.findAll { it }
+    chroms  = (params.test_chromosomes ?: (1..22)).collect { 'chr' + it }
+
+    ref_genome = Channel.fromPath(params.ref_genome, checkIfExists: true)
+        .combine(Channel.fromPath(params.ref_fai, checkIfExists: true))
+
+    centromere_bed = params.centromere_bed
+        ? file(params.centromere_bed, checkIfExists: true) : file("${projectDir}/assets/NO_FILE")
+    low_mappability_bed = params.low_mappability_bed
+        ? file(params.low_mappability_bed, checkIfExists: true) : file("${projectDir}/assets/NO_FILE")
+    run_taxonomy_req = params.run_methylation_taxonomy.toString() == 'true' && params.reftss_promoters
+    reftss_promoters = run_taxonomy_req
+        ? file(params.reftss_promoters, checkIfExists: true) : file("${projectDir}/assets/NO_FILE")
+    imprinted_genes = params.imprinted_genes
+        ? file(params.imprinted_genes, checkIfExists: true) : file("${projectDir}/assets/NO_FILE")
+
+    tumor_bam_ch = Channel.fromList(samples.collectMany { sm -> chroms.collect { ch ->
+        def bam = file("${up}/split/${sm}/Tumor/${sm}_Tumor_${ch}.bam", checkIfExists: true)
+        def bai = file("${up}/split/${sm}/Tumor/${sm}_Tumor_${ch}.bam.bai", checkIfExists: true)
+        [[sampleID: sm, chr: ch], bam, bai]
+    } })
+
+    haplotagphase_ch = Channel.fromList(samples.collectMany { sm -> chroms.collect { ch ->
+        def v = file("${up}/haplotagphase/${sm}/${sm}_${ch}_phased.vcf.gz", checkIfExists: true)
+        [[sampleID: sm, chr: ch], v]
+    } })
+
+    shapeit_raw_ch = Channel.fromList(samples.collectMany { sm -> chroms.collect { ch ->
+        def v = file("${up}/shapeit4/${sm}/shapeit_${sm}-${ch}.vcf", checkIfExists: true)
+        [[sampleID: sm, chr: ch], v]
+    } })
+    shapeit_idx = BCFTOOLS_INDEX_4(shapeit_raw_ch)
+
+    normal_phased_ch = Channel.fromList(samples.collectMany { sm -> chroms.collect { ch ->
+        def candidates = params.shortread.toString() == 'true'
+            ? [file("${up}/whatshap/${sm}/${sm}_${ch}.vcf"), file("${up}/whatshap/${sm}/Normal/${sm}_${ch}.vcf")]
+            : [file("${up}/longphase/${sm}/${sm}_${ch}_snp.vcf"), file("${up}/longphase/${sm}/Normal/${sm}_${ch}_snp.vcf")]
+        def vcf = candidates.find { it.exists() }
+        if (!vcf) { error "Normal phased VCF not found for ${sm} ${ch}: tried ${candidates}" }
+        [[sampleID: sm, chr: ch], vcf]
+    } })
+
+    battenberg_input = haplotagphase_ch
+        .join(shapeit_idx.map { meta, v, csi -> [meta.subMap('sampleID', 'chr'), v, csi] })
+        .join(normal_phased_ch)
+        .map { key, tumor_vcf, shapeit_vcf, shapeit_csi, normal_vcf ->
+            [key, tumor_vcf, shapeit_vcf, shapeit_csi, normal_vcf]
+        }
+
+    BATTENBERG_PHASE(battenberg_input)
+
+    // Choose tumour haplotagging VCF:
+    // - Matched ONT normal (shortread=false, shared normal frame): haplotag tumour BAM
+    //   directly with normal LONGPHASE.out.vcf so tumour and normal share the EXACT same
+    //   H1/H2 haplotype frame by construction (including across LOH/CNLOH arms).
+    // - Short-read normal (shortread=true, e.g. PDO organoids): haplotag tumour BAM with
+    //   BATTENBERG_PHASE's chromosome-scale Battenberg-corrected SHAPEIT4 VCF.
+    if (params.shortread.toString() == 'true') {
+        haplotag_vcf_ch = BATTENBERG_PHASE.out.haplotag_vcf
+            .map { meta, v, idx -> [meta.subMap('sampleID', 'chr'), v, idx] }
+    } else if (params.methylation_shared_normal_frame.toString() == 'true') {
+        haplotag_vcf_ch = BCFTOOLS_INDEX_1(normal_phased_ch)
+            .map { meta, v, idx -> [meta.subMap('sampleID', 'chr'), v, idx] }
+    } else {
+        haplotag_vcf_ch = BATTENBERG_PHASE.out.vcf
+            .map { meta, v, idx -> [meta.subMap('sampleID', 'chr'), v, idx] }
+    }
+
+    input_haplotag_T_corrected = haplotag_vcf_ch
+        .join(tumor_bam_ch, by: 0)
+        .combine(ref_genome)
+        .map { meta, v, idx, bam, bai, ref, fai ->
+            [meta + [type: 'Tumor'], v, idx, bam, bai, ref, fai]
+        }
+    HAPLOTAG_BAM_T_CORRECTED(input_haplotag_T_corrected)
+    bam_haplotag_corrected = SAMTOOLS_INDEX_CORRECTED(HAPLOTAG_BAM_T_CORRECTED.out.bam)
+
+    METYLATION_HAPLOTYPE_T(
+        HAPLOTAG_BAM_T_CORRECTED.out.bam.join(HAPLOTAG_BAM_T_CORRECTED.out.list),
+        ref_genome
+    )
+
+    // Always produce total-BAM tumour methylation so unphased CpGs/promoters are preserved
+    MODKIT_T(bam_haplotag_corrected.map { meta, bam, bai ->
+        [meta + [hp: 'Tumor'], bam, bai]
+    }.combine(ref_genome))
+    bed_T = BCFTOOLS_BGZIP_T(MODKIT_T.out.bed.map { meta, bed ->
+        [meta + [hp: 'Tumor'], bed]
+    }).map { meta, bed, idx ->
+        [meta.subMap('sampleID', 'chr'), bed, idx]
+    }
+
+    battenberg_by_sample = BATTENBERG_PHASE.out.vcf.map { meta, v, idx ->
+        [meta.subMap('sampleID'), meta.chr, v, idx]
+    }.groupTuple().map { meta, chrs, vcfs, idxs ->
+        def order = (0..<chrs.size()).toList().sort(false) { a, b ->
+            def ca = chrs[a].replaceFirst(/^chr/, '')
+            def cb = chrs[b].replaceFirst(/^chr/, '')
+            def ia = ca.isNumber() ? ca.toInteger() : (1000 + ca.hashCode())
+            def ib = cb.isNumber() ? cb.toInteger() : (1000 + cb.hashCode())
+            ia <=> ib
+        }
+        [meta, order.collect { vcfs[it] }, order.collect { idxs[it] }]
+    }
+    concat_vcf = BCFTOOLS_CONCAT(battenberg_by_sample)
+
+    somatic_rows = samples.collectMany { sm ->
+        def sv = file("${up}/variant_calling/clairS/${sm}/${sm}_variants.vcf.gz")
+        sv.exists() ? [[[sampleID: sm], sv]] : []
+    }
+    somatic_ch = Channel.fromList(somatic_rows)
+
+    LOCATE_CN(concat_vcf.vcf, somatic_ch, centromere_bed, low_mappability_bed)
+
+    if (params.shortread.toString() == 'true') {
+        LOCATE_METHYLATION_TUMOUR_ONLY(
+            METYLATION_HAPLOTYPE_T.out.meth_h1,
+            METYLATION_HAPLOTYPE_T.out.meth_h2,
+            bed_T,
+            LOCATE_CN.out.purity_ploidy,
+            LOCATE_CN.out.cn_segments,
+            reftss_promoters,
+            imprinted_genes,
+            BATTENBERG_PHASE.out.haplotag_vcf
+        )
+        LOCATE_SOMATIC(
+            somatic_ch,
+            bam_haplotag_corrected,
+            LOCATE_METHYLATION_TUMOUR_ONLY.out.cn_haplotype_map,
+            LOCATE_CN.out.purity_ploidy,
+            low_mappability_bed
+        )
+    } else {
+        meth_norm = { hap ->
+            Channel.fromList(samples.collectMany { sm -> chroms.collect { ch ->
+                def stem = "${up}/modkit/${sm}/${hap}_Normal_${sm}_${ch}_methylation.bed.gz"
+                [[sampleID: sm, chr: ch, type: 'Normal'], file(stem, checkIfExists: true), file(stem + '.tbi', checkIfExists: true)]
+            } })
+        }
+        LOCATE_METHYLATION(
+            METYLATION_HAPLOTYPE_T.out.meth_h1,
+            METYLATION_HAPLOTYPE_T.out.meth_h2,
+            bed_T,
+            meth_norm.call('H1'),
+            meth_norm.call('H2'),
+            LOCATE_CN.out.purity_ploidy,
+            LOCATE_CN.out.cn_segments,
+            reftss_promoters,
+            imprinted_genes,
+            BATTENBERG_PHASE.out.vcf,
+            normal_phased_ch
+        )
+        LOCATE_SOMATIC(
+            somatic_ch,
+            bam_haplotag_corrected,
+            LOCATE_METHYLATION.out.cn_haplotype_map,
+            LOCATE_CN.out.purity_ploidy,
+            low_mappability_bed
+        )
+    }
+}
+
 workflow {
-  if (params.locate_only.toString() == 'true') {
+  if (params.from_battenberg.toString() == 'true') {
+    FROM_BATTENBERG()
+  } else if (params.locate_only.toString() == 'true') {
     LOCATE_ONLY()
   } else if (params.somatic_only.toString() == 'true') {
     SOMATIC()
@@ -307,8 +494,8 @@ workflow {
 
       BATTENBERG_PHASE(battenberg_input)
 
-      // re-haplotag tumor bam using the battenberg-corrected (GT-swapped) vcf
-      input_haplotag_T_corrected = BATTENBERG_PHASE.out.vcf.map{ meta, v, idx ->
+      // re-haplotag tumor bam using chromosome-scale Battenberg-corrected SHAPEIT4 vcf
+      input_haplotag_T_corrected = BATTENBERG_PHASE.out.haplotag_vcf.map{ meta, v, idx ->
         [meta.subMap('sampleID','chr'), v, idx]
       }.join(tmp_tumour, by:0).combine(ref_genome).map{ meta, v, idx, bam, bai, ref, fai ->
         meta = meta + [type:'Tumor']
@@ -320,32 +507,30 @@ workflow {
       // run methylation on tumor using the corrected haplotag bam
       METYLATION_HAPLOTYPE_T(HAPLOTAG_BAM_T_CORRECTED.out.bam.join(HAPLOTAG_BAM_T_CORRECTED.out.list), ref_genome)
 
-      if (params.run_modkit.toString() == 'true') {
+      if (params.run_modkit.toString() == 'true' || params.run_locate.toString() == 'true') {
         MODKIT_T(bam_haplotag_corrected.map{meta, bam, bai ->
           meta = meta + [hp:'Tumor']
           [meta, bam, bai]
         }.combine(ref_genome))
+        bed_T_sr = BCFTOOLS_BGZIP_T(MODKIT_T.out.bed.map{meta, bed ->
+          meta = meta + [hp:'Tumor']
+          [meta, bed]
+        }).map{meta, bed, idx ->
+          [meta.subMap('sampleID','chr'), bed, idx]
+        }
       }
 
-      // segmentation + copy-number inference (LOCATE)
+      // segmentation + copy-number inference + tumour-only CN-aware methylation table (LOCATE)
       if (params.run_locate.toString() == 'true') {
-        // Combine all per-chromosome battenberg_phase VCFs into one
-        // whole-genome VCF per sample before LOCATE_CN -- DP_T/DP_N are raw,
-        // un-normalized per-chromosome depths (see battenberg_phase.R), so
-        // the genome-wide normalization downstream needs every chromosome
-        // present at once, not one at a time. groupTuple() preserves
-        // per-chromosome arrival order, not genomic order, but
-        // `bcftools concat --naive` requires inputs already in genome
-        // order -- so sort each sample's grouped (chr, vcf, idx) list by
-        // chr (numeric where possible, e.g. '1'..'22' before 'X'/'Y') here
-        // before handing it to BCFTOOLS_CONCAT.
         battenberg_by_sample = BATTENBERG_PHASE.out.vcf.map{ meta, v, idx ->
           [meta.subMap('sampleID'), meta.chr, v, idx]
         }.groupTuple().map{ meta, chrs, vcfs, idxs ->
           def order = (0..<chrs.size()).toList().sort(false){ a, b ->
-            def ca = chrs[a].isNumber() ? chrs[a].toInteger() : (1000 + chrs[a].hashCode())
-            def cb = chrs[b].isNumber() ? chrs[b].toInteger() : (1000 + chrs[b].hashCode())
-            ca <=> cb
+            def ca = chrs[a].replaceFirst(/^chr/, '')
+            def cb = chrs[b].replaceFirst(/^chr/, '')
+            def ia = ca.isNumber() ? ca.toInteger() : (1000 + ca.hashCode())
+            def ib = cb.isNumber() ? cb.toInteger() : (1000 + cb.hashCode())
+            ia <=> ib
           }
           [meta, order.collect{ vcfs[it] }, order.collect{ idxs[it] }]
         }
@@ -353,6 +538,24 @@ workflow {
         concat_vcf = BCFTOOLS_CONCAT(battenberg_by_sample)
 
         LOCATE_CN(concat_vcf.vcf, somatic_vcf_ch, centromere_bed, low_mappability_bed)
+
+        LOCATE_METHYLATION_TUMOUR_ONLY(
+          METYLATION_HAPLOTYPE_T.out.meth_h1,
+          METYLATION_HAPLOTYPE_T.out.meth_h2,
+          bed_T_sr,
+          LOCATE_CN.out.purity_ploidy,
+          LOCATE_CN.out.cn_segments,
+          reftss_promoters,
+          imprinted_genes,
+          BATTENBERG_PHASE.out.haplotag_vcf
+        )
+        LOCATE_SOMATIC(
+          somatic_vcf_ch,
+          bam_haplotag_corrected,
+          LOCATE_METHYLATION_TUMOUR_ONLY.out.cn_haplotype_map,
+          LOCATE_CN.out.purity_ploidy,
+          low_mappability_bed
+        )
       }
 
     } else {
@@ -408,41 +611,53 @@ workflow {
 
       BATTENBERG_PHASE(battenberg_input)
 
-      // re-haplotag tumor bam using the battenberg-corrected (GT-swapped) vcf
-      input_haplotag_T_corrected = BATTENBERG_PHASE.out.vcf.map{ meta, v, idx ->
-        [meta.subMap('sampleID','chr'), v, idx]
-      }.join(bam_tumor, by:0).combine(ref_genome).map{ meta, v, idx, bam, bai, ref, fai ->
-        meta = meta + [type:'Tumor']
-        [meta, v, idx, bam, bai, ref, fai]
+      // Tumour methylation haplotagging:
+      // By default (methylation_shared_normal_frame=true), reuse HAPLOTAG_BAM_T
+      // (already tagged directly with normal LONGPHASE.out.vcf) so tumour and normal
+      // share the EXACT same H1/H2 haplotype frame by construction and LOH arms stay
+      // tagged to the retained normal haplotype.
+      if (params.methylation_shared_normal_frame.toString() == 'true') {
+        tumor_meth_bam_list = HAPLOTAG_BAM_T.out.bam.join(HAPLOTAG_BAM_T.out.list)
+        tumor_meth_bam_indexed = bam_haplotag
+      } else {
+        input_haplotag_T_corrected = BATTENBERG_PHASE.out.vcf.map{ meta, v, idx ->
+          [meta.subMap('sampleID','chr'), v, idx]
+        }.join(bam_tumor, by:0).combine(ref_genome).map{ meta, v, idx, bam, bai, ref, fai ->
+          meta = meta + [type:'Tumor']
+          [meta, v, idx, bam, bai, ref, fai]
+        }
+        HAPLOTAG_BAM_T_CORRECTED(input_haplotag_T_corrected)
+        tumor_meth_bam_indexed = SAMTOOLS_INDEX_CORRECTED(HAPLOTAG_BAM_T_CORRECTED.out.bam)
+        tumor_meth_bam_list = HAPLOTAG_BAM_T_CORRECTED.out.bam.join(HAPLOTAG_BAM_T_CORRECTED.out.list)
       }
-      
-      HAPLOTAG_BAM_T_CORRECTED(input_haplotag_T_corrected)
-      bam_haplotag_corrected = SAMTOOLS_INDEX_CORRECTED(HAPLOTAG_BAM_T_CORRECTED.out.bam)
 
-      // run methylation on normal and tumor (tumor uses the corrected haplotag bam)
-      METYLATION_HAPLOTYPE_T(HAPLOTAG_BAM_T_CORRECTED.out.bam.join(HAPLOTAG_BAM_T_CORRECTED.out.list), ref_genome)
+      // run methylation on normal and tumor
+      METYLATION_HAPLOTYPE_T(tumor_meth_bam_list, ref_genome)
       METYLATION_HAPLOTYPE_N(HAPLOTAG_BAM_N.out.bam.join(HAPLOTAG_BAM_N.out.list), ref_genome)
 
+      if (params.run_modkit.toString() == 'true' || params.run_locate.toString() == 'true') {
+        MODKIT_T(tumor_meth_bam_indexed.map{meta, bam, bai ->
+          meta = meta + [hp:'Tumor']
+          [meta, bam, bai]
+        }.combine(ref_genome))
+
+        bed_T = BCFTOOLS_BGZIP_T(MODKIT_T.out.bed.map{meta, bed ->
+          meta = meta + [hp:'Tumor']
+          [meta, bed]
+        }).map{meta, bed, idx ->
+          [meta.subMap('sampleID','chr'), bed, idx]
+        }
+      }
+
       if (params.run_modkit.toString() == 'true') {
-        // modkit tumor and normal
+        // modkit normal + tumor-normal DMR
         MODKIT_N(split_N.map{meta, bam, bai ->
           meta = meta + [hp:'Normal']
           [meta, bam, bai]
         }.combine(ref_genome))
 
-        MODKIT_T(bam_haplotag_corrected.map{meta, bam, bai ->
-          meta = meta + [hp:'Tumor']
-          [meta, bam, bai]
-        }.combine(ref_genome))
-
         bed_N = BCFTOOLS_BGZIP_N(MODKIT_N.out.bed.map{meta, bed ->
           meta = meta + [hp:'Normal']
-          [meta, bed]
-        }).map{meta, bed, idx ->
-          [meta.subMap('sampleID','chr'), bed, idx]
-        }
-        bed_T = BCFTOOLS_BGZIP_T(MODKIT_T.out.bed.map{meta, bed ->
-          meta = meta + [hp:'Tumor']
           [meta, bed]
         }).map{meta, bed, idx ->
           [meta.subMap('sampleID','chr'), bed, idx]
@@ -457,23 +672,15 @@ workflow {
 
       // segmentation + copy-number + methylation inference (LOCATE)
       if (params.run_locate.toString() == 'true') {
-        // Combine all per-chromosome battenberg_phase VCFs into one
-        // whole-genome VCF per sample before LOCATE_CN -- DP_T/DP_N are raw,
-        // un-normalized per-chromosome depths (see battenberg_phase.R), so
-        // the genome-wide normalization downstream needs every chromosome
-        // present at once, not one at a time. groupTuple() preserves
-        // per-chromosome arrival order, not genomic order, but
-        // `bcftools concat --naive` requires inputs already in genome
-        // order -- so sort each sample's grouped (chr, vcf, idx) list by
-        // chr (numeric where possible, e.g. '1'..'22' before 'X'/'Y') here
-        // before handing it to BCFTOOLS_CONCAT.
         battenberg_by_sample = BATTENBERG_PHASE.out.vcf.map{ meta, v, idx ->
           [meta.subMap('sampleID'), meta.chr, v, idx]
         }.groupTuple().map{ meta, chrs, vcfs, idxs ->
           def order = (0..<chrs.size()).toList().sort(false){ a, b ->
-            def ca = chrs[a].isNumber() ? chrs[a].toInteger() : (1000 + chrs[a].hashCode())
-            def cb = chrs[b].isNumber() ? chrs[b].toInteger() : (1000 + chrs[b].hashCode())
-            ca <=> cb
+            def ca = chrs[a].replaceFirst(/^chr/, '')
+            def cb = chrs[b].replaceFirst(/^chr/, '')
+            def ia = ca.isNumber() ? ca.toInteger() : (1000 + ca.hashCode())
+            def ib = cb.isNumber() ? cb.toInteger() : (1000 + cb.hashCode())
+            ia <=> ib
           }
           [meta, order.collect{ vcfs[it] }, order.collect{ idxs[it] }]
         }
@@ -485,6 +692,7 @@ workflow {
         LOCATE_METHYLATION(
           METYLATION_HAPLOTYPE_T.out.meth_h1,
           METYLATION_HAPLOTYPE_T.out.meth_h2,
+          bed_T,
           METYLATION_HAPLOTYPE_N.out.meth_h1,
           METYLATION_HAPLOTYPE_N.out.meth_h2,
           LOCATE_CN.out.purity_ploidy,
@@ -493,6 +701,13 @@ workflow {
           imprinted_genes,
           BATTENBERG_PHASE.out.vcf,
           LONGPHASE.out.vcf
+        )
+        LOCATE_SOMATIC(
+          somatic_vcf_ch,
+          tumor_meth_bam_indexed,
+          LOCATE_METHYLATION.out.cn_haplotype_map,
+          LOCATE_CN.out.purity_ploidy,
+          low_mappability_bed
         )
       }
     }

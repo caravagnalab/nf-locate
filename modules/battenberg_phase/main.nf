@@ -11,7 +11,8 @@ process BATTENBERG_PHASE {
       tuple val(meta), path(tumor_vcf), path(shapeit_vcf), path(shapeit_csi), path(normal_vcf)
 
     output:
-      tuple val(meta), path('*.vcf.gz'), path('*.vcf.gz.tbi'), emit: 'vcf'
+      tuple val(meta), path('*_battenberg.vcf.gz'), path('*_battenberg.vcf.gz.tbi'), emit: 'vcf'
+      tuple val(meta), path('*_battenberg_haplotag.vcf.gz'), path('*_battenberg_haplotag.vcf.gz.tbi'), emit: 'haplotag_vcf'
 
     script:
     """
@@ -20,6 +21,7 @@ process BATTENBERG_PHASE {
         --shapeit ${shapeit_vcf} \
         --normal ${normal_vcf} \
         --output ${meta.sampleID}_${meta.chr}_battenberg.vcf.gz \
+        --output-haplotag ${meta.sampleID}_${meta.chr}_battenberg_haplotag.vcf \
         --sample ${meta.sampleID} \
         --chr ${meta.chr}
 
@@ -29,5 +31,9 @@ process BATTENBERG_PHASE {
     rm ${meta.sampleID}_${meta.chr}_battenberg.vcf.gz.tmp
 
     tabix -p vcf ${meta.sampleID}_${meta.chr}_battenberg.vcf.gz
+
+    bgzip -c ${meta.sampleID}_${meta.chr}_battenberg_haplotag.vcf > ${meta.sampleID}_${meta.chr}_battenberg_haplotag.vcf.gz
+    rm ${meta.sampleID}_${meta.chr}_battenberg_haplotag.vcf
+    tabix -p vcf ${meta.sampleID}_${meta.chr}_battenberg_haplotag.vcf.gz
     """
 }

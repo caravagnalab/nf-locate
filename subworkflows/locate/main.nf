@@ -2,6 +2,7 @@
 
 include { PREPARE_TABLE_VCF } from '../../modules/prepare_table_vcf/'
 include { PREPARE_TABLE_METHYLATION } from '../../modules/prepare_table_methylation/'
+include { BUILD_CN_HAPLOTYPE_MAP } from '../../modules/build_cn_haplotype_map/'
 include { PREPARE_TABLE_SOMATIC_VCF } from '../../modules/prepare_table_somatic_vcf/'
 include { ALIGN_VAF as ALIGN_VAF_CHROM } from '../../modules/align_vaf/'
 include { ALIGN_VAF as ALIGN_VAF_GENOME } from '../../modules/align_vaf/'
@@ -13,9 +14,9 @@ include { CN_INFERENCE } from '../../modules/cn_inference/'
 include { CN_EXPAND_SEGMENTS } from '../../modules/cn_expand_segments/'
 include { CN_PLOT } from '../../modules/cn_plot/'
 include { CN_DIAGNOSTIC_PLOT } from '../../modules/cn_diagnostic_plot/'
-include { METHYLATION_INFERENCE } from '../../modules/methylation_inference/'
 include { CLASSIFY_POSTERIOR } from '../../modules/classify_posterior/'
 include { AGGREGATE_PROMOTERS } from '../../modules/aggregate_promoters/'
+include { PHASE_SOMATIC } from '../../modules/phase_somatic/'
 
 
 workflow LOCATE_CN {
@@ -149,6 +150,7 @@ workflow LOCATE_CN {
         cn = CN_INFERENCE.out.cn
         cn_segments = CN_EXPAND_SEGMENTS.out.segments
         purity_ploidy = CN_INFERENCE.out.purity_ploidy
+        segment_posteriors = CN_INFERENCE.out.segment_posteriors
         cn_plot = CN_PLOT.out.plot
         cn_diagnostic_plot = CN_DIAGNOSTIC_PLOT.out.plot
 }
@@ -158,6 +160,7 @@ workflow LOCATE_METHYLATION {
     take:
         meth_h1_tumor   // tuple(meta, bed.gz, tbi) keyed by sampleID, chr, type -- modkit H1 bedMethyl
         meth_h2_tumor   // tuple(meta, bed.gz, tbi) keyed by sampleID, chr, type -- modkit H2 bedMethyl
+        meth_total_tumor // tuple(meta, bed.gz, tbi) keyed by sampleID, chr -- total-BAM tumour bedMethyl (or empty channel)
         meth_h1_normal  // tuple(meta, bed.gz, tbi) keyed by sampleID, chr, type -- modkit H1 bedMethyl
         meth_h2_normal  // tuple(meta, bed.gz, tbi) keyed by sampleID, chr, type -- modkit H2 bedMethyl
         purity_ploidy   // tuple(meta, csv) keyed by sampleID -- LOCATE_CN's one-row purity/ploidy
@@ -189,27 +192,57 @@ workflow LOCATE_METHYLATION {
             [meta.subMap(key), bed, tbi]
         }.join(meth_h2_tumor.map { meta, bed, tbi ->
             [meta.subMap(key), bed, tbi]
-        }).join(meth_h1_normal.map { meta, bed, tbi ->
+        }, failOnMismatch: true, failOnDuplicate: true).join(meth_h1_normal.map { meta, bed, tbi ->
             [meta.subMap(key), bed, tbi]
-        }).join(meth_h2_normal.map { meta, bed, tbi ->
+        }, failOnMismatch: true, failOnDuplicate: true).join(meth_h2_normal.map { meta, bed, tbi ->
             [meta.subMap(key), bed, tbi]
-        })
+        }, failOnMismatch: true, failOnDuplicate: true)
 
-        // Tumor/normal H1/H2 orientation: phasing labels H1/H2 arbitrarily per phase
-        // block, independently per sample, so tumor and normal H1 only agree by
-        // chance. Joining both phased VCFs lets `prepare-table from-bed` reorient the
-        // normal per block and mark `orientation_resolved`; without it TSM/NSM would
-        // silently compare mismatched haplotypes about half the time.
-        if (params.methylation_reorient.toString() == 'true') {
+        // Tumor/normal H1/H2 orientation:
+        // When methylation_shared_normal_frame=true (default for matched ONT),
+        // BOTH normal and tumour BAMs were haplotagged directly with normal
+        // LONGPHASE.out.vcf so H1/H2 match by construction (including across LOH
+        // arms): pass NO_FILE as tumor_vcf and normal_phased_vcf as the shared frame.
+        no_file_vcf = file("${projectDir}/assets/NO_FILE")
+        shared_normal = params.methylation_shared_normal_frame.toString() == 'true'
+        if (shared_normal) {
             meth_table_input = meth_table_input
-                .join(tumor_phased_vcf.map { meta, v, tbi -> [meta.subMap(key), v] })
-                .join(normal_phased_vcf.map { meta, v -> [meta.subMap(key), v] })
+                .join(normal_phased_vcf.map { meta, v -> [meta.subMap(key), v] }, failOnMismatch: true, failOnDuplicate: true)
+                .map { k, a, b, c, d, e, f, g, h, nv -> [k, a, b, c, d, e, f, g, h, no_file_vcf, nv] }
+        } else if (params.methylation_reorient.toString() == 'true') {
+            meth_table_input = meth_table_input
+                .join(tumor_phased_vcf.map { meta, v, tbi -> [meta.subMap(key), v] }, failOnMismatch: true, failOnDuplicate: true)
+                .join(normal_phased_vcf.map { meta, v -> [meta.subMap(key), v] }, failOnMismatch: true, failOnDuplicate: true)
         } else {
-            no_file_vcf = file("${projectDir}/assets/NO_FILE")
             meth_table_input = meth_table_input.map { k, a, b, c, d, e, f, g, h -> [k, a, b, c, d, e, f, g, h, no_file_vcf, no_file_vcf] }
         }
 
-        methylation_table = PREPARE_TABLE_METHYLATION(meth_table_input).table
+        // Build an explicit per-chromosome CN-to-haplotype map in the exact
+        // haplotagging frame (shared normal LONGPHASE PS blocks when shared_normal=true).
+        map_vcf = tumor_phased_vcf.map { meta, v, tbi -> [meta.subMap(key), v, tbi] }
+        if (shared_normal) {
+            map_vcf = map_vcf
+                .join(normal_phased_vcf.map { meta, nv -> [meta.subMap(key), nv] }, failOnMismatch: true, failOnDuplicate: true)
+                .map { mk, v, tbi, nv -> [mk.subMap('sampleID'), mk, v, tbi, nv] }
+        } else {
+            map_vcf = map_vcf.map { mk, v, tbi -> [mk.subMap('sampleID'), mk, v, tbi, no_file_vcf] }
+        }
+        map_cn = cn_segments.map { meta, f -> [meta.subMap('sampleID'), f] }
+        map_purity = purity_ploidy.map { meta, f -> [meta.subMap('sampleID'), f] }
+        map_input = map_vcf.combine(map_cn, by: 0).combine(map_purity, by: 0)
+            .map { sample, meta, v, tbi, nv, cn, pp -> [meta, v, tbi, nv, cn, pp] }
+        BUILD_CN_HAPLOTYPE_MAP(map_input)
+        no_file_total = file("${projectDir}/assets/NO_FILE")
+        meth_table_with_cn = meth_table_input.join(BUILD_CN_HAPLOTYPE_MAP.out.cn_map, failOnMismatch: true, failOnDuplicate: true)
+        total_by_key = meth_total_tumor.map { meta, bed, tbi -> [meta.subMap(key), bed] }
+        meth_table_final = meth_table_with_cn
+            .join(total_by_key, remainder: true)
+            .filter { row -> row[1] != null }
+            .map { row ->
+                def total_f = row[-1] != null ? row[-1] : no_file_total
+                row[0..-2] + [total_f]
+            }
+        methylation_table = PREPARE_TABLE_METHYLATION(meth_table_final).table
 
         // purity_ploidy is one row per sampleID (genome-wide) -- fan it out
         // to every chromosome of that sample via combine(by: sampleID).
@@ -219,17 +252,13 @@ workflow LOCATE_METHYLATION {
         table_with_purity = table_by_sample.combine(purity_by_sample, by: 0)
             .map { key_, meta, t, pp -> [meta, t, pp] }
 
-        METHYLATION_INFERENCE(table_with_purity)
+        // Probabilistic U/S/C posterior classification (exact batched 2D quadrature
+        // by default for binomial): produces per-CpG betaT summaries, L2 (U/S/C),
+        // L1L2, L4, P_ASM, and haplotype-matched P_TSM/P_NSM in a single pass.
+        CLASSIFY_POSTERIOR(table_with_purity)
 
-        // classify-posterior/aggregate-promoters is additive alongside
-        // infer-asm/analyze-asm above, not a replacement -- see
-        // add_classify_posterior_arguments' own CLI help text. Gated on
-        // run_methylation_taxonomy since it needs a refTSS promoter
-        // reference the pipeline has no vendored default for.
-        run_taxonomy = params.run_methylation_taxonomy.toString() == 'true'
-        if (run_taxonomy) {
-            CLASSIFY_POSTERIOR(table_with_purity)
-
+        run_promoters = params.run_methylation_taxonomy.toString() == 'true' && reftss_promoters.name != 'NO_FILE'
+        if (run_promoters) {
             cn_by_sample = cn_segments.map { meta, f -> [meta.subMap('sampleID'), f] }
             classified_by_sample = CLASSIFY_POSTERIOR.out.classified.map { meta, f -> [meta.subMap('sampleID'), meta, f] }
 
@@ -240,21 +269,139 @@ workflow LOCATE_METHYLATION {
 
             AGGREGATE_PROMOTERS(agg_input)
 
-            // one row per sample: concatenate all chromosomes' per-chromosome
-            // promoter tables, matching aggregate_promoters_reftss.py's own
-            // per-sample pd.concat -- keeps the whole-genome file directly
-            // comparable to that reference output.
             promoters_genome = AGGREGATE_PROMOTERS.out.promoters
                 .map { meta, f -> [meta.subMap('sampleID').sampleID, f] }
                 .collectFile(keepHeader: true, skip: 1, storeDir: "${params.outdir}/locate/methylation/promoters") { sampleID, f ->
                     ["${sampleID}_promoters_reftss.csv", f]
                 }
+
+            tss_genome = AGGREGATE_PROMOTERS.out.tss
+                .map { meta, f -> [meta.subMap('sampleID').sampleID, f] }
+                .collectFile(keepHeader: true, skip: 1, storeDir: "${params.outdir}/locate/methylation/tss") { sampleID, f ->
+                    ["${sampleID}_tss_reftss.csv", f]
+                }
         }
 
     emit:
-        betat = METHYLATION_INFERENCE.out.betat
-        asm   = METHYLATION_INFERENCE.out.asm
-        classified = run_taxonomy ? CLASSIFY_POSTERIOR.out.classified : Channel.empty()
-        promoters  = run_taxonomy ? AGGREGATE_PROMOTERS.out.promoters : Channel.empty()
-        promoters_genome = run_taxonomy ? promoters_genome : Channel.empty()
+        cn_haplotype_map = BUILD_CN_HAPLOTYPE_MAP.out.cn_map
+        methylation_table = methylation_table
+        classified = CLASSIFY_POSTERIOR.out.classified
+        promoters  = run_promoters ? AGGREGATE_PROMOTERS.out.promoters : Channel.empty()
+        promoters_genome = run_promoters ? promoters_genome : Channel.empty()
+        tss        = run_promoters ? AGGREGATE_PROMOTERS.out.tss : Channel.empty()
+        tss_genome = run_promoters ? tss_genome : Channel.empty()
+}
+
+
+workflow LOCATE_METHYLATION_TUMOUR_ONLY {
+    take:
+        meth_h1_tumor     // tuple(meta, bed.gz, tbi) keyed by sampleID, chr, type
+        meth_h2_tumor     // tuple(meta, bed.gz, tbi) keyed by sampleID, chr, type
+        meth_total_tumor  // tuple(meta, bed.gz, tbi) keyed by sampleID, chr
+        purity_ploidy     // tuple(meta, csv) keyed by sampleID
+        cn_segments       // tuple(meta, csv) keyed by sampleID
+        reftss_promoters  // path -- refTSS promoter CSV, or NO_FILE to skip promoter aggregation
+        imprinted_genes   // path -- imprinted gene list, or NO_FILE
+        tumor_phased_vcf  // tuple(meta, vcf, tbi) keyed by sampleID, chr
+
+    main:
+        key = ['sampleID', 'chr']
+        no_file = file("${projectDir}/assets/NO_FILE")
+
+        map_vcf = tumor_phased_vcf.map { meta, v, tbi -> [meta.subMap('sampleID'), meta.subMap(key), v, tbi] }
+        map_cn = cn_segments.map { meta, f -> [meta.subMap('sampleID'), f] }
+        map_purity = purity_ploidy.map { meta, f -> [meta.subMap('sampleID'), f] }
+        map_input = map_vcf.combine(map_cn, by: 0).combine(map_purity, by: 0)
+            .map { sample, meta, v, tbi, cn, pp -> [meta, v, tbi, no_file, cn, pp] }
+        BUILD_CN_HAPLOTYPE_MAP(map_input)
+
+        total_by_key = meth_total_tumor.map { meta, bed, tbi -> [meta.subMap(key), bed] }
+        meth_input = meth_h1_tumor.map { meta, bed, tbi -> [meta.subMap(key), bed, tbi] }
+            .join(meth_h2_tumor.map { meta, bed, tbi -> [meta.subMap(key), bed, tbi] }, failOnMismatch: true, failOnDuplicate: true)
+            .join(BUILD_CN_HAPLOTYPE_MAP.out.cn_map, failOnMismatch: true, failOnDuplicate: true)
+            .join(total_by_key, remainder: true)
+            .filter { row -> row[1] != null }
+            .map { k, h1, h1i, h2, h2i, cn_map, tot ->
+                [k, h1, h1i, h2, h2i, no_file, no_file, no_file, no_file, no_file, no_file, cn_map, (tot != null ? tot : no_file)]
+            }
+
+        methylation_table = PREPARE_TABLE_METHYLATION(meth_input).table
+
+        table_by_sample = methylation_table.map { meta, t -> [meta.subMap('sampleID'), meta, t] }
+        purity_by_sample = purity_ploidy.map { meta, pp -> [meta.subMap('sampleID'), pp] }
+        table_with_purity = table_by_sample.combine(purity_by_sample, by: 0)
+            .map { key_, meta, t, pp -> [meta, t, pp] }
+
+        CLASSIFY_POSTERIOR(table_with_purity)
+
+        run_promoters = params.run_methylation_taxonomy.toString() == 'true' && reftss_promoters.name != 'NO_FILE'
+        if (run_promoters) {
+            cn_by_sample = cn_segments.map { meta, f -> [meta.subMap('sampleID'), f] }
+            classified_by_sample = CLASSIFY_POSTERIOR.out.classified.map { meta, f -> [meta.subMap('sampleID'), meta, f] }
+
+            agg_input = classified_by_sample.combine(cn_by_sample, by: 0)
+                .map { key_, meta, f, cn -> [meta, f, cn] }
+                .combine(Channel.fromPath(reftss_promoters))
+                .combine(Channel.fromPath(imprinted_genes))
+
+            AGGREGATE_PROMOTERS(agg_input)
+
+            promoters_genome = AGGREGATE_PROMOTERS.out.promoters
+                .map { meta, f -> [meta.subMap('sampleID').sampleID, f] }
+                .collectFile(keepHeader: true, skip: 1, storeDir: "${params.outdir}/locate/methylation/promoters") { sampleID, f ->
+                    ["${sampleID}_promoters_reftss.csv", f]
+                }
+
+            tss_genome = AGGREGATE_PROMOTERS.out.tss
+                .map { meta, f -> [meta.subMap('sampleID').sampleID, f] }
+                .collectFile(keepHeader: true, skip: 1, storeDir: "${params.outdir}/locate/methylation/tss") { sampleID, f ->
+                    ["${sampleID}_tss_reftss.csv", f]
+                }
+        }
+
+    emit:
+        cn_haplotype_map = BUILD_CN_HAPLOTYPE_MAP.out.cn_map
+        methylation_table = methylation_table
+        classified = CLASSIFY_POSTERIOR.out.classified
+        promoters  = run_promoters ? AGGREGATE_PROMOTERS.out.promoters : Channel.empty()
+        promoters_genome = run_promoters ? promoters_genome : Channel.empty()
+        tss        = run_promoters ? AGGREGATE_PROMOTERS.out.tss : Channel.empty()
+        tss_genome = run_promoters ? tss_genome : Channel.empty()
+}
+
+
+workflow LOCATE_SOMATIC {
+    take:
+        somatic_vcf          // tuple(meta, vcf) keyed by sampleID (empty channel if no somatic calls)
+        haplotagged_bam      // tuple(meta, bam, bai) keyed by sampleID, chr (in same frame as cn_haplotype_map)
+        cn_haplotype_map     // tuple(meta, csv) keyed by sampleID, chr
+        purity_ploidy        // tuple(meta, csv) keyed by sampleID
+        low_mappability_bed  // path to ENCODE low-mappability BED/TSV, or NO_FILE
+
+    main:
+        key = ['sampleID', 'chr']
+        bam_and_cn = haplotagged_bam.map { meta, bam, bai -> [meta.subMap(key), bam, bai] }
+            .join(cn_haplotype_map.map { meta, cm -> [meta.subMap(key), cm] }, failOnMismatch: true, failOnDuplicate: true)
+            .map { mk, bam, bai, cm -> [mk.subMap('sampleID'), mk, bam, bai, cm] }
+
+        som_by_sample = somatic_vcf.map { meta, v -> [meta.subMap('sampleID'), v] }
+        pp_by_sample  = purity_ploidy.map { meta, pp -> [meta.subMap('sampleID'), pp] }
+
+        phase_input = bam_and_cn
+            .combine(som_by_sample, by: 0)
+            .combine(pp_by_sample, by: 0)
+            .combine(Channel.fromPath(low_mappability_bed))
+            .map { sm, mk, bam, bai, cm, sv, pp, lm -> [mk, sv, bam, bai, cm, pp, lm] }
+
+        PHASE_SOMATIC(phase_input)
+
+        phased_genome = PHASE_SOMATIC.out.phased
+            .map { meta, f -> [meta.subMap('sampleID').sampleID, f] }
+            .collectFile(keepHeader: true, skip: 1, storeDir: "${params.outdir}/locate/somatic") { sampleID, f ->
+                ["${sampleID}_somatic_phased.csv", f]
+            }
+
+    emit:
+        phased = PHASE_SOMATIC.out.phased
+        phased_genome = phased_genome
 }

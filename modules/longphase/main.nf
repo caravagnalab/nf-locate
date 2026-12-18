@@ -21,7 +21,7 @@ process LONGPHASE {
         --mod-file=${mod} \
         -b ${bam} \
         -r ${ref_genome} \
-        -t 24 \
+        -t ${task.cpus} \
         -o ${meta.sampleID}_${meta.chr}_snp \
         --ont
     """

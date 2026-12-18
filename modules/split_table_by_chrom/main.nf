@@ -4,7 +4,7 @@ process SPLIT_TABLE_BY_CHROM {
     tag "${meta.sampleID}"
     label "process_low"
     label "error_retry"
-    container 'docker://lvaleriani/locate:v1.3'
+    container { params.locate_image }
 
     input:
       tuple val(meta), path(table)

@@ -4,7 +4,7 @@ process MERGE_BREAKPOINTS {
     tag "${meta.sampleID}"
     label "process_low"
     label "error_retry"
-    container 'docker://lvaleriani/locate:v1.3'
+    container { params.locate_image }
 
     input:
       // binned_chrom_tables is optional (pass NO_FILE when segmentation ran directly
